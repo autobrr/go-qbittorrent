@@ -65,7 +65,16 @@ func TestWebAPIActionsMatchFeatureProbes(t *testing.T) {
 		require.NotContains(t, probes, probe.WebAPIVersion, "two feature probes of Web API %s", probe.WebAPIVersion)
 		probes[probe.WebAPIVersion] = probe
 	}
-	for version, capture := range loadWebAPICaptures(t) {
+	captures := loadWebAPICaptures(t)
+	sourced := map[string]bool{}
+	for _, capture := range captures {
+		sourced[capture.WebAPIVersion] = true
+	}
+	for webAPI := range probes {
+		require.True(t, sourced[webAPI], "a feature probe has Web API %s, which no file in testdata/webapi/ has: "+
+			"add its release to webAPITags in internal/capture/webapi.go and run go run . webapi", webAPI)
+	}
+	for version, capture := range captures {
 		t.Run(version, func(t *testing.T) {
 			probe, ok := probes[capture.WebAPIVersion]
 			require.True(t, ok, "no feature probe of Web API %s", capture.WebAPIVersion)
