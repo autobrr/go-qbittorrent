@@ -19,7 +19,7 @@ func loadPreferenceCaptures(t *testing.T) map[string][]byte {
 	t.Helper()
 	paths, err := filepath.Glob("testdata/preferences/*.json")
 	require.NoError(t, err)
-	require.Len(t, paths, 8)
+	require.Len(t, paths, len(captureVersions(t, "preferences")))
 	captures := make(map[string][]byte, len(paths))
 	for _, path := range paths {
 		data, err := os.ReadFile(path)

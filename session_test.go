@@ -113,8 +113,10 @@ func TestClient_SessionActions_ServerError(t *testing.T) {
 }
 
 func TestSyncManager_SessionPaused(t *testing.T) {
-	read := func(name string) string {
-		body, err := os.ReadFile(filepath.Join("testdata", "torrents", name))
+	versions := captureVersions(t, "torrents")
+	newest := versions[len(versions)-1]
+	read := func(kind string) string {
+		body, err := os.ReadFile(filepath.Join("testdata", "torrents", newest+"-"+kind+".json"))
 		require.NoError(t, err)
 		return string(body)
 	}
@@ -124,9 +126,9 @@ func TestSyncManager_SessionPaused(t *testing.T) {
 		want        bool
 		serverState bool
 	}{
-		{"recorded full update", read("5.3.0-full.json"), false, true},
+		{"recorded full update", read("full"), false, true},
 		{"paused", `{"rid":3,"server_state":{"session_state":true}}`, true, true},
-		{"recorded delta without the field", read("5.3.0-delta.json"), true, true},
+		{"recorded delta without the field", read("delta"), true, true},
 		{"no server state", `{"rid":5}`, true, false},
 		{"resumed", `{"rid":6,"server_state":{"session_state":false}}`, false, true},
 	}

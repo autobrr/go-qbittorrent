@@ -137,7 +137,7 @@ func loadFilterCaptures(t *testing.T) map[string]*filterCapture {
 	t.Helper()
 	files, err := filepath.Glob(filepath.Join("testdata", "filters", "*.json"))
 	require.NoError(t, err)
-	require.Len(t, files, 7, "one capture for each release from 4.3.9 to 5.3.0")
+	require.Len(t, files, len(captureVersions(t, "filters")))
 	captures := map[string]*filterCapture{}
 	for _, file := range files {
 		body, err := os.ReadFile(file)

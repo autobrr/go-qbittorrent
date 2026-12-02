@@ -19,8 +19,6 @@ import (
 	"time"
 )
 
-var filterVersions = []string{"4.3.9", "4.5.5", "4.6.7", "5.0.4", "5.1.4", "5.2.4", "5.3.0"}
-
 // knownStates is KnownTorrentStates() of go-qbittorrent. This command is its own
 // module, so it keeps a copy. The library test fails when a capture has no
 // result for one of these names.
@@ -105,9 +103,17 @@ func (r *rig) place(name, dir string) error {
 // releases. Container A runs with no network. Container B shares only the
 // loopback of A, and seeds to A and from A.
 func captureFilters(scratch string, versions []string) error {
-	if len(versions) == 0 {
-		versions = filterVersions
+	lists, err := readVersions()
+	if err != nil {
+		return err
 	}
+	if versions, err = lists.check("filters", versions); err != nil {
+		return err
+	}
+	return recordFilters(scratch, versions)
+}
+
+func recordFilters(scratch string, versions []string) error {
 	if os.Getuid() == 0 {
 		return errors.New("filters: run as a user that is not root, because chmod 000 has no effect for root")
 	}

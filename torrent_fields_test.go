@@ -2,6 +2,7 @@ package qbittorrent
 
 import (
 	"encoding/json"
+	"go/version"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,26 +18,31 @@ func TestTorrent52RecordedFields(t *testing.T) {
 		return []int64{torrent.PiecesNum, torrent.PiecesHave, torrent.PieceSize, torrent.TotalWasted,
 			torrent.CreationDate, torrent.ConnectionsCount, torrent.ConnectionsLimit}
 	}
-	for _, tc := range []struct {
-		version string
-		full    []int64
-		delta   []int64
-	}{
-		{"4.6.7", []int64{0, 0, 0, 0, 0, 0, 0}, []int64{0, 0, 0, 0, 0, 0, 0}},
-		{"5.0.0", []int64{0, 0, 0, 0, 0, 0, 0}, []int64{0, 0, 0, 0, 0, 0, 0}},
-		{"5.1.4", []int64{0, 0, 0, 0, 0, 0, 0}, []int64{0, 0, 0, 0, 0, 0, 0}},
-		{"5.2.4", []int64{2, 0, 65536, 0, 1793047865, 0, 100}, []int64{2, 2, 65536, 0, 1793047865, 0, 100}},
-		{"5.3.0", []int64{2, 0, 65536, 0, 1793708954, 0, 100}, []int64{2, 2, 65536, 0, 1793708954, 0, 100}},
-	} {
-		t.Run(tc.version, func(t *testing.T) {
+	for _, v := range captureVersions(t, "torrents") {
+		t.Run(v, func(t *testing.T) {
 			read := func(kind string) []byte {
-				body, err := os.ReadFile(filepath.Join("testdata", "torrents", tc.version+"-"+kind+".json"))
+				body, err := os.ReadFile(filepath.Join("testdata", "torrents", v+"-"+kind+".json"))
 				require.NoError(t, err)
 				return body
 			}
 			full, info, delta := read("full"), read("info"), read("delta")
 			var initial MainData
 			require.NoError(t, json.Unmarshal(full, &initial))
+			var tc struct{ full, delta []int64 }
+			if version.Compare("go"+v, "go5.2.0") < 0 {
+				tc.full, tc.delta = make([]int64, 7), make([]int64, 7)
+			} else {
+				var raw struct {
+					Torrents map[string]struct {
+						CreationDate int64 `json:"creation_date"`
+					} `json:"torrents"`
+				}
+				require.NoError(t, json.Unmarshal(full, &raw))
+				created := raw.Torrents[hash].CreationDate
+				require.Positive(t, created)
+				tc.full = []int64{2, 0, 65536, 0, created, 0, 100}
+				tc.delta = []int64{2, 2, 65536, 0, created, 0, 100}
+			}
 			client := newCompatibilityClient(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {

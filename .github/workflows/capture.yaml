@@ -1,0 +1,207 @@
+name: Capture new qBittorrent releases
+
+on:
+  schedule:
+    - cron: '37 4 * * 1'
+  workflow_dispatch:
+
+concurrency:
+  group: capture
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CAPTURES: '^(internal/capture/versions\.json|testdata/(features|filters|preferences|torrents)/[0-9]+\.[0-9]+\.[0-9]+(-[a-z-]+)?\.json)$'
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      changed: ${{ steps.patch.outputs.changed }}
+      branch: ${{ steps.base.outputs.branch }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Start from the open capture pull request
+        id: base
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          branch=$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --json headRefName,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not) | .headRefName | select(startswith("capture/"))] | first // empty')
+          if [[ -z "$branch" ]]; then
+            exit 0
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          git config user.name 'capture'
+          git config user.email 'capture@localhost'
+          git merge -q --no-edit "origin/$branch"
+          others=$(git diff --no-renames --name-only origin/main HEAD | grep -vE "$CAPTURES" || true)
+          if [[ -n "$others" ]]; then
+            echo "::error::$branch changes files outside the captures: ${others//$'\n'/, }"
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: internal/capture/go.mod
+          cache: false
+
+      - name: Install mkbrr
+        run: go install github.com/autobrr/mkbrr@v1.30.0
+
+      - name: Capture the new releases
+        working-directory: internal/capture
+        run: |
+          skopeo list-tags docker://lscr.io/linuxserver/qbittorrent | jq -r '.Tags[]' | go run . update
+
+      - name: Save the change as a patch
+        id: patch
+        run: |
+          git add -A internal/capture/versions.json testdata
+          git diff --cached --binary > "$RUNNER_TEMP/change.patch"
+          if [[ -s "$RUNNER_TEMP/change.patch" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload the change
+        if: steps.patch.outputs.changed
+        uses: actions/upload-artifact@v7
+        with:
+          name: capture
+          path: ${{ runner.temp }}/change.patch
+          retention-days: 7
+
+  open:
+    needs: capture
+    if: needs.capture.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Download the change
+        uses: actions/download-artifact@v8
+        with:
+          name: capture
+          path: ${{ runner.temp }}/capture
+
+      - name: Apply the change
+        id: apply
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ needs.capture.outputs.branch }}
+        run: |
+          git config user.name 'qui-rabbit[bot]'
+          git config user.email '346308562+qui-rabbit[bot]@users.noreply.github.com'
+          if [[ -n "$BRANCH" ]] && [[ "$(gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json state --jq .state)" != OPEN ]]; then
+            echo "::error::The capture pull request of $BRANCH closed during the capture. Run the workflow again."
+            exit 1
+          fi
+          if [[ -n "$BRANCH" ]]; then
+            git switch -q "$BRANCH"
+            git merge -q --no-edit origin/main
+          else
+            git switch -q -c "capture/qbittorrent-$GITHUB_RUN_ID"
+          fi
+          git apply --index "$RUNNER_TEMP/capture/change.patch"
+          others=$(git diff --no-renames --name-only origin/main | grep -vE "$CAPTURES" || true)
+          if [[ -n "$others" ]]; then
+            echo "::error::The change touches files outside the captures: ${others//$'\n'/, }"
+            exit 1
+          fi
+          modes=$(git diff --no-renames --raw origin/main | awk '$2 != "100644" && $2 != "000000"')
+          if [[ -n "$modes" ]]; then
+            echo "::error::The change adds a file that is not a regular file: $modes"
+            exit 1
+          fi
+          jq -e '[.[][] | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")] | all' internal/capture/versions.json > /dev/null
+          echo "branch=$(git branch --show-current)" >> "$GITHUB_OUTPUT"
+
+      - name: Create the app token
+        id: app-token
+        uses: actions/create-github-app-token@v3.4.0
+        with:
+          app-id: ${{ vars.RATCHET_APP_ID }}
+          private-key: ${{ secrets.RATCHET_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Open or update the pull request
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          EXISTING: ${{ needs.capture.outputs.branch }}
+          BRANCH: ${{ steps.apply.outputs.branch }}
+          TITLE: 'test(capture): record new qBittorrent releases'
+        run: |
+          gh auth setup-git
+          git commit -q -m "$TITLE"
+          git show origin/main:internal/capture/versions.json > "$RUNNER_TEMP/old-versions.json"
+          {
+            echo "## Description"
+            echo
+            echo "The weekly capture found new qBittorrent releases in the linuxserver image, ran them in Docker containers with no network, and recorded their replies. The tests read every recorded release, so a red check means that a release changed a reply that this library reads. A green one is safe to merge."
+            echo
+            echo "| Capture | Added | Replaced |"
+            echo "|---|---|---|"
+            jq -r --slurpfile old "$RUNNER_TEMP/old-versions.json" '
+              to_entries[] | .key as $k | .value as $new | ($old[0][$k] // []) as $was
+              | ($new - $was) as $added | ($was - $new) as $removed
+              | select($added != [] or $removed != [])
+              | "| \($k) | \($added | join(", ")) | \($removed | join(", ")) |"' internal/capture/versions.json
+            echo
+            echo "Files that changed:"
+            echo
+            echo '```'
+            git diff --no-renames --name-status origin/main HEAD
+            echo '```'
+            echo
+            echo
+            echo "## Downstream impact"
+            echo
+            echo "Only test data changes, so no caller gets a change."
+            echo
+            echo "- **qui**: none"
+            echo "- **autobrr**: none"
+            echo "- **librrary**: none"
+            echo
+            echo "## How has this been tested?"
+            echo
+            echo "The capture ran each new release in a Docker container on the runner. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo "## Checklist"
+            echo
+            echo "- [x] My PR title follows the [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/#summary) format (it becomes the squashed commit message)"
+            echo
+            echo "## AI disclosure"
+            echo
+            echo "No AI wrote this change. The capture workflow made it."
+          } > "$RUNNER_TEMP/body.md"
+          git push -q origin "$BRANCH"
+          if [[ -n "$EXISTING" ]]; then
+            gh pr edit "$BRANCH" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/body.md"
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+              --title "$TITLE" --body-file "$RUNNER_TEMP/body.md"
+          fi
