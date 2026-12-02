@@ -45,6 +45,8 @@ func (c *Client) LoginCtx(ctx context.Context) error {
 	switch resp.StatusCode {
 	case http.StatusForbidden:
 		return ErrIPBanned
+	case http.StatusUnauthorized:
+		return errors.Wrap(ErrBadCredentials, "login error; status code: %d", resp.StatusCode)
 	case http.StatusOK, http.StatusNoContent:
 		break
 	default:
@@ -67,13 +69,17 @@ func (c *Client) LoginCtx(ctx context.Context) error {
 	// place cookies in jar for future requests
 	if cookies := resp.Cookies(); len(cookies) > 0 {
 		c.setCookies(cookies)
-	} else if bodyString != "Ok." {
+	} else if bodyString != "Ok." && !keptSession(resp) {
 		return ErrBadCredentials
 	}
 
 	c.log.Printf("logged into client: %v", c.cfg.Host)
 
 	return nil
+}
+
+func keptSession(resp *http.Response) bool {
+	return resp.StatusCode == http.StatusNoContent && resp.Request != nil && resp.Request.Header.Get("Cookie") != ""
 }
 
 // GetBuildInfo get qBittorrent build information.
