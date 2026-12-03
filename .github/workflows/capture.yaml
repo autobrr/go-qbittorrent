@@ -61,6 +61,8 @@ jobs:
           cache: false
 
       - name: Install mkbrr
+        env:
+          GOTOOLCHAIN: auto
         run: go install github.com/autobrr/mkbrr@v1.30.0
 
       - name: Capture the new releases
