@@ -15,31 +15,32 @@ type webAPIAction struct {
 	Params *[]string `json:"params"`
 }
 
-// loadWebAPICaptures reads the files that the webapi subcommand of
-// internal/capture wrote, keyed by qBittorrent version.
-func loadWebAPICaptures(t *testing.T) map[string]map[string]webAPIAction {
+type webAPICapture struct {
+	WebAPIVersion string                  `json:"webapi_version"`
+	Actions       map[string]webAPIAction `json:"actions"`
+}
+
+func loadWebAPICaptures(t *testing.T) map[string]webAPICapture {
 	t.Helper()
 	paths, err := filepath.Glob("testdata/webapi/*.json")
 	require.NoError(t, err)
 	require.Len(t, paths, 11)
-	captures := make(map[string]map[string]webAPIAction, len(paths))
+	captures := make(map[string]webAPICapture, len(paths))
 	for _, path := range paths {
 		data, err := os.ReadFile(path)
 		require.NoError(t, err)
-		var capture struct {
-			Actions map[string]webAPIAction `json:"actions"`
-		}
+		var capture webAPICapture
 		require.NoError(t, json.Unmarshal(data, &capture))
-		captures[strings.TrimSuffix(filepath.Base(path), ".json")] = capture.Actions
+		captures[strings.TrimSuffix(filepath.Base(path), ".json")] = capture
 	}
 	return captures
 }
 
 func TestWebAPIActionsComplete(t *testing.T) {
-	for version, actions := range loadWebAPICaptures(t) {
+	for version, capture := range loadWebAPICaptures(t) {
 		t.Run(version, func(t *testing.T) {
-			require.NotEmpty(t, actions)
-			for name, action := range actions {
+			require.NotEmpty(t, capture.Actions)
+			for name, action := range capture.Actions {
 				require.NotNil(t, action.Method, name)
 				require.Contains(t, []string{"POST", "any"}, *action.Method, name)
 				require.NotNil(t, action.Params, name)
@@ -48,20 +49,38 @@ func TestWebAPIActionsComplete(t *testing.T) {
 	}
 }
 
-// TestWebAPIActionsMatchFeatureProbes checks the actions that the source lists
-// against the live probes in testdata/features/.
 func TestWebAPIActionsMatchFeatureProbes(t *testing.T) {
-	for version, actions := range loadWebAPICaptures(t) {
+	type featureProbe struct {
+		WebAPIVersion string         `json:"webapi_version"`
+		Endpoints     map[string]int `json:"endpoints"`
+	}
+	files, err := filepath.Glob(filepath.Join("testdata", "features", "*.json"))
+	require.NoError(t, err)
+	probes := map[string]featureProbe{}
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		require.NoError(t, err)
+		var probe featureProbe
+		require.NoError(t, json.Unmarshal(data, &probe))
+		require.NotContains(t, probes, probe.WebAPIVersion, "two feature probes of Web API %s", probe.WebAPIVersion)
+		probes[probe.WebAPIVersion] = probe
+	}
+	captures := loadWebAPICaptures(t)
+	sourced := map[string]bool{}
+	for _, capture := range captures {
+		sourced[capture.WebAPIVersion] = true
+	}
+	for webAPI := range probes {
+		require.True(t, sourced[webAPI], "a feature probe has Web API %s, which no file in testdata/webapi/ has: "+
+			"add its release to webAPITags in internal/capture/webapi.go and run go run . webapi", webAPI)
+	}
+	for version, capture := range captures {
 		t.Run(version, func(t *testing.T) {
-			data, err := os.ReadFile(filepath.Join("testdata", "features", version+".json"))
-			require.NoError(t, err)
-			var probe struct {
-				Endpoints map[string]int `json:"endpoints"`
-			}
-			require.NoError(t, json.Unmarshal(data, &probe))
+			probe, ok := probes[capture.WebAPIVersion]
+			require.True(t, ok, "no feature probe of Web API %s", capture.WebAPIVersion)
 			require.NotEmpty(t, probe.Endpoints)
 			for name, code := range probe.Endpoints {
-				_, listed := actions[name]
+				_, listed := capture.Actions[name]
 				require.Equal(t, code != 404, listed, "%s answered %d", name, code)
 			}
 		})

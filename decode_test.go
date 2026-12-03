@@ -38,7 +38,7 @@ func TestGetTrackersCtx(t *testing.T) {
 }
 
 func TestGetTrackersCtx_RecordedResponses(t *testing.T) {
-	for _, version := range []string{"4.6.7", "5.0.0", "5.1.4", "5.2.4", "5.3.0"} {
+	for _, version := range captureVersions(t, "torrents") {
 		t.Run(version, func(t *testing.T) {
 			body, err := os.ReadFile(filepath.Join("testdata", "torrents", version+"-info-trackers.json"))
 			require.NoError(t, err)

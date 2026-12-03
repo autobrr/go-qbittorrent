@@ -15,9 +15,11 @@ for the qBittorrent WebAPI. There is no app, no database and no frontend here.
 - The JSON files in `testdata/preferences/`, `testdata/torrents/`, `testdata/features/` and
   `testdata/filters/` are real qBittorrent responses, recorded from local Docker images by
   `go run . features`, `go run . preferences`, `go run . torrents` and `go run . filters` in
-  `internal/capture/`. CI does not run these commands. Change the files only through the
-  command: for a new qBittorrent release, add it to the version list of each subcommand and
-  run the subcommand again.
+  `internal/capture/`. Their version lists live in `internal/capture/versions.json`, and the
+  tests expect one capture per listed version. Change the files only through the commands.
+  For a new qBittorrent release, run `echo <version> | go run . update`: it updates the
+  lists, captures the release and deletes the captures it replaces. The weekly
+  `capture.yaml` workflow runs the same command and opens one pull request.
 - `filter_results_test.go` fails on each difference between the library filter and
   `testdata/filters/` that it does not name. To accept a new difference, name it there
   with its reason.
@@ -70,3 +72,4 @@ rule that only review enforces is broken again, add a check in the same change.
 | The recorded WebAPI actions match the qBittorrent source and the feature probes | `TestWebAPIActionsComplete` and `TestWebAPIActionsMatchFeatureProbes` in `webapi_actions_test.go` |
 | A test talks only to `httptest`, never to a real tracker or qBittorrent | Review only |
 | `testdata/` changes only through the capture commands | Review only |
+| Each capture folder holds one capture per version in `internal/capture/versions.json` | `TestCapturesMatchVersionLists` in `capture_versions_test.go` |

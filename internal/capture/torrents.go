@@ -11,8 +11,6 @@ import (
 	"strings"
 )
 
-var torrentVersions = []string{"4.6.7", "5.0.0", "5.1.4", "5.2.4", "5.3.0"}
-
 // pieceFields are the torrent fields that qBittorrent 5.2.0 added.
 var pieceFields = []string{"pieces_num", "pieces_have", "piece_size", "total_wasted", "creation_date", "connections_count", "connections_limit"}
 
@@ -35,9 +33,18 @@ func (t torrent) has(want bool) bool {
 	return true
 }
 
-// captureTorrents writes the sync/maindata, torrents/info, and recheck delta
-// responses of one stopped torrent to testdata/torrents/. qBittorrent runs with no network.
-func captureTorrents(scratch string) error {
+func captureTorrents(scratch string, versions []string) error {
+	lists, err := readVersions()
+	if err != nil {
+		return err
+	}
+	if versions, err = lists.check("torrents", versions); err != nil {
+		return err
+	}
+	return recordTorrents(scratch, versions)
+}
+
+func recordTorrents(scratch string, versions []string) error {
 	// Two 64 KiB pieces keep hashing small and make the recheck observable.
 	content := filepath.Join(scratch, "pieces.bin")
 	if err := mkbrr(content, 131072, "--private"); err != nil {
@@ -45,7 +52,7 @@ func captureTorrents(scratch string) error {
 	}
 	// Keep the previous captures if any version fails its assertions.
 	captures := map[string][]byte{}
-	for _, v := range torrentVersions {
+	for _, v := range versions {
 		err := captureTorrent(v, scratch, captures)
 		removeContainer()
 		if err != nil {
