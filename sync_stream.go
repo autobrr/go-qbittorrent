@@ -57,7 +57,13 @@ func (sm *SyncManager) Stream(ctx context.Context, idleTimeout time.Duration) er
 		if sm.seal != nil {
 			sm.seal.verify()
 		}
-		return true, sm.processSync(ctx, source, raw, time.Now(), nil)
+		updateCtx := ctx
+		if source.FullUpdate && sm.options.BeforeFullUpdate != nil {
+			var cancel context.CancelFunc
+			updateCtx, cancel = context.WithTimeout(ctx, sm.client.syncTimeout())
+			defer cancel()
+		}
+		return true, sm.processSync(updateCtx, source, raw, time.Now(), nil)
 	})
 	if err != nil {
 		return fmt.Errorf("sync/events: %w", err)

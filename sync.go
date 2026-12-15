@@ -194,11 +194,14 @@ func (sm *SyncManager) startSync(ctx context.Context) <-chan singleflight.Result
 				err = &syncPanic{value: r, stack: debug.Stack()}
 			}
 		}()
-		c := sm.client
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(c.retryAttempts)*(2*c.attemptTimeout()+c.retryDelay))
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sm.client.syncTimeout())
 		defer cancel()
 		return sm.doSync(ctx)
 	})
+}
+
+func (c *Client) syncTimeout() time.Duration {
+	return time.Duration(c.retryAttempts) * (2*c.attemptTimeout() + c.retryDelay)
 }
 
 // syncPanic carries a panic out of the shared sync. Each caller that waits for

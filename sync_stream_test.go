@@ -41,6 +41,9 @@ func TestManagerStreamSharesPollingState(t *testing.T) {
 		SealSnapshots: true,
 		BeforeFullUpdate: func(ctx context.Context, data *MainData) error {
 			assert.NoError(t, ctx.Err())
+			deadline, bounded := ctx.Deadline()
+			assert.True(t, bounded)
+			assert.Greater(t, time.Until(deadline), client.attemptTimeout())
 			full = append(full, len(data.Torrents))
 			if len(data.Torrents) == 2 {
 				return errors.New("probe failed")
