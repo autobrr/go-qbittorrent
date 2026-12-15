@@ -216,8 +216,8 @@ func BenchmarkSyncManager_ApplyUnchangedSync(b *testing.B) {
 	source := &MainData{Rid: 2}
 	raw := map[string]any{"rid": float64(2)}
 	for b.Loop() {
-		next, changes := buildSnapshot(sm.SnapshotUnchecked(), source, raw)
-		sm.applySyncResult(source, raw, next, changes, time.Now(), nil)
+		next := sm.prepare(source, raw)
+		sm.applySyncResult(next, time.Now(), nil)
 	}
 }
 

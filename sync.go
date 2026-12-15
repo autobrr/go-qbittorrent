@@ -18,9 +18,8 @@ import (
 // SyncManager manages synchronization of MainData updates and provides
 // a consistent view of the qBittorrent state across partial updates.
 type SyncManager struct {
-	mu                 sync.RWMutex
-	data               *MainData // holds no torrents: they are in snapshot
-	snapshot           atomic.Pointer[SyncSnapshot]
+	mu sync.RWMutex
+	syncState
 	clock              atomic.Pointer[syncClock] // nil until the first sync attempt ends
 	lastSuccessfulSync time.Time
 	lastError          error
@@ -30,7 +29,21 @@ type SyncManager struct {
 	bgMu               sync.Mutex
 	bgDone             chan struct{} // closed when the background sync ends; nil when none runs
 	options            SyncOptions
-	seal               *snapshotSeal // nil unless SealSnapshots is on; only doSync uses it
+	seal               *snapshotSeal
+	stream             atomic.Pointer[managerStream]
+	polling            bool
+}
+
+type syncState struct {
+	data     *MainData // holds no torrents: they are in snapshot
+	snapshot atomic.Pointer[SyncSnapshot]
+}
+
+type pendingSync struct {
+	source   *MainData
+	raw      map[string]any
+	snapshot *SyncSnapshot
+	changes  MainDataChanges
 }
 
 // syncClock is the time and the duration of the last sync attempt.
@@ -181,11 +194,14 @@ func (sm *SyncManager) startSync(ctx context.Context) <-chan singleflight.Result
 				err = &syncPanic{value: r, stack: debug.Stack()}
 			}
 		}()
-		c := sm.client
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(c.retryAttempts)*(2*c.attemptTimeout()+c.retryDelay))
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sm.client.syncTimeout())
 		defer cancel()
 		return sm.doSync(ctx)
 	})
+}
+
+func (c *Client) syncTimeout() time.Duration {
+	return time.Duration(c.retryAttempts) * (2*c.attemptTimeout() + c.retryDelay)
 }
 
 // syncPanic carries a panic out of the shared sync. Each caller that waits for
@@ -214,6 +230,23 @@ func syncResult(res singleflight.Result) error {
 // round-trip parks every reader (including the *Unchecked getters) for the
 // full request duration whenever the server responds slowly.
 func (sm *SyncManager) doSync(ctx context.Context) (interface{}, error) {
+	sm.mu.Lock()
+	sm.polling = true
+	stream := sm.stream.Load()
+	sm.mu.Unlock()
+	defer func() {
+		sm.mu.Lock()
+		sm.polling = false
+		sm.mu.Unlock()
+	}()
+	if stream != nil {
+		stream.cancel()
+		select {
+		case <-stream.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	startTime := time.Now()
 
 	if sm.seal != nil {
@@ -239,7 +272,10 @@ func (sm *SyncManager) doSync(ctx context.Context) (interface{}, error) {
 	}
 
 	source, rawData, err := sm.client.SyncMainDataCtxWithRaw(fetchCtx, rid)
+	return nil, sm.processSync(ctx, source, rawData, startTime, err)
+}
 
+func (sm *SyncManager) processSync(ctx context.Context, source *MainData, rawData map[string]any, startTime time.Time, err error) error {
 	// The callback gets the sync deadline, not the one-attempt deadline of the
 	// fetch, which the fetch can have used up.
 	var cbErr error
@@ -249,16 +285,20 @@ func (sm *SyncManager) doSync(ctx context.Context) (interface{}, error) {
 
 	// The snapshot is built without the lock: only this sync writes it, and
 	// readers keep the published one until applySyncResult swaps it.
-	var next *SyncSnapshot
-	var changes MainDataChanges
+	var next pendingSync
 	if err == nil {
-		next, changes = buildSnapshot(sm.snapshot.Load(), source, rawData)
+		next = sm.prepare(source, rawData)
+		if sm.stream.Load() != nil {
+			if err := next.checkStreamUpdate(); err != nil {
+				return err
+			}
+		}
 		if sm.seal != nil {
-			sm.seal.record(next)
+			sm.seal.record(next.snapshot)
 		}
 	}
 
-	update, syncUpdate, leftOut := sm.applySyncResult(source, rawData, next, changes, startTime, err)
+	update, syncUpdate, leftOut := sm.applySyncResult(next, startTime, err)
 
 	// Report the callback error after the update enters the cache, so that
 	// a checked getter in OnError does not wait for this sync.
@@ -277,20 +317,20 @@ func (sm *SyncManager) doSync(ctx context.Context) (interface{}, error) {
 		if sm.options.OnError != nil {
 			sm.options.OnError(err)
 		}
-		return nil, err
+		return err
 	}
 	if len(leftOut) > 0 && sm.options.OnTorrentsLeftOut != nil {
 		sm.options.OnTorrentsLeftOut(leftOut)
 	}
 	if update != nil && sm.options.OnUpdate != nil {
-		update.Torrents = next.torrentMap()
+		update.Torrents = next.snapshot.torrentMap()
 		sm.options.OnUpdate(update)
 	}
 	if syncUpdate != nil && sm.options.OnSyncUpdate != nil {
 		sm.options.OnSyncUpdate(*syncUpdate)
 	}
 
-	return nil, nil
+	return nil
 }
 
 // buildSnapshot builds the snapshot that follows prev after a sync response,
@@ -314,13 +354,39 @@ func buildSnapshot(prev *SyncSnapshot, source *MainData, rawData map[string]any)
 	return next, changes
 }
 
+func (s *syncState) prepare(source *MainData, raw map[string]any) pendingSync {
+	prev := s.snapshot.Load()
+	next, changes := buildSnapshot(prev, source, raw)
+	next.number = 1
+	if prev != nil {
+		next.number = prev.number + 1
+	}
+	return pendingSync{source: source, raw: raw, snapshot: next, changes: changes}
+}
+
+func (s *syncState) publish(next pendingSync, now time.Time) {
+	s.data.applySyncExceptTorrents(next.source, next.raw, next.changes)
+	next.snapshot.time = now
+	s.snapshot.Store(next.snapshot)
+}
+
+func (s *syncState) update() SyncUpdate {
+	return SyncUpdate{
+		Snapshot:    s.snapshot.Load(),
+		Changes:     cloneChanges(s.data.Changes),
+		ServerState: s.data.ServerState,
+		Categories:  cloneCategories(s.data.Categories),
+		Tags:        slices.Clone(s.data.Tags),
+		Trackers:    maps.Clone(s.data.Trackers),
+	}
+}
+
 // applySyncResult merges a fetched sync response, publishes next, and updates
-// the sync clocks under a brief write lock. changes tells what the response
-// changed in the torrents. When the response changed the data, it returns a
-// copy of the merged data without the torrents for OnUpdate, and the update
-// for OnSyncUpdate, each only when that callback is set. It also returns the
-// hashes that the merge left out of the snapshot.
-func (sm *SyncManager) applySyncResult(source *MainData, rawData map[string]any, next *SyncSnapshot, changes MainDataChanges, startTime time.Time, syncErr error) (update *MainData, syncUpdate *SyncUpdate, leftOut []string) {
+// the sync clocks under a brief write lock. When the response changed the
+// data, it returns a copy of the merged data without the torrents for OnUpdate,
+// and the update for OnSyncUpdate, each only when that callback is set.
+// It also returns the hashes that the merge left out of the snapshot.
+func (sm *SyncManager) applySyncResult(next pendingSync, startTime time.Time, syncErr error) (update *MainData, syncUpdate *SyncUpdate, leftOut []string) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -332,28 +398,14 @@ func (sm *SyncManager) applySyncResult(source *MainData, rawData map[string]any,
 
 	now := time.Now()
 	if syncErr == nil {
-		sm.data.applySyncExceptTorrents(source, rawData, changes)
-		leftOut = slices.Clone(changes.TorrentsLeftOut)
-		next.time = now
-		if prev := sm.snapshot.Load(); prev != nil {
-			next.number = prev.number + 1
-		} else {
-			next.number = 1
-		}
-		sm.snapshot.Store(next)
+		sm.publish(next, now)
+		leftOut = slices.Clone(next.changes.TorrentsLeftOut)
 		if !sm.data.Changes.empty() {
 			if sm.options.OnUpdate != nil {
 				update = sm.copyMainData(sm.data)
 			}
 			if sm.options.OnSyncUpdate != nil {
-				syncUpdate = &SyncUpdate{
-					Snapshot:    next,
-					Changes:     cloneChanges(sm.data.Changes),
-					ServerState: sm.data.ServerState,
-					Categories:  cloneCategories(sm.data.Categories),
-					Tags:        slices.Clone(sm.data.Tags),
-					Trackers:    maps.Clone(sm.data.Trackers),
-				}
+				syncUpdate = new(sm.update())
 			}
 		}
 	} else {
@@ -369,6 +421,9 @@ func (sm *SyncManager) applySyncResult(source *MainData, rawData map[string]any,
 	sm.clock.Store(&syncClock{last: now, duration: now.Sub(startTime)})
 	if syncErr == nil {
 		sm.lastSuccessfulSync = now
+		if stream := sm.stream.Load(); stream != nil && !stream.started() {
+			close(stream.ready)
+		}
 	}
 	sm.lastError = syncErr
 	return update, syncUpdate, leftOut
@@ -379,6 +434,16 @@ func (sm *SyncManager) applySyncResult(source *MainData, rawData map[string]any,
 // Missing data makes the caller wait for the sync, but for no longer than
 // the client timeout (one request attempt).
 func (sm *SyncManager) ensureFreshData() {
+	if stream := sm.stream.Load(); stream != nil {
+		if sm.options.DynamicSync && sm.snapshot.Load() == nil {
+			select {
+			case <-stream.ready:
+			case <-stream.done:
+			case <-time.After(sm.client.attemptTimeout()):
+			}
+		}
+		return
+	}
 	// It takes no lock, so a read does not wait for a sync that applies.
 	clock := sm.clock.Load()
 	coldCache := clock == nil
@@ -741,7 +806,9 @@ func (sm *SyncManager) autoSync(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(interval):
-			_ = sm.Sync(ctx)
+			if sm.stream.Load() == nil {
+				_ = sm.Sync(ctx)
+			}
 
 			// Calculate next interval based on sync options
 			if sm.options.DynamicSync {

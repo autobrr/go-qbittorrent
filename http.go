@@ -25,10 +25,7 @@ func (c *Client) getCtx(ctx context.Context, endpoint string, opts map[string]st
 	return c.getWithLostResponseCtx(ctx, endpoint, opts, nil)
 }
 
-// getWithLostResponseCtx works as getCtx. With afterLostResponse set, an
-// attempt that the server can have answered is followed by one last attempt
-// with those query parameters (see retryDo).
-func (c *Client) getWithLostResponseCtx(ctx context.Context, endpoint string, opts, afterLostResponse map[string]string) (*http.Response, error) {
+func (c *Client) newGetRequest(ctx context.Context, endpoint string, opts map[string]string) (*http.Request, error) {
 	reqUrl := c.buildUrl(endpoint, opts)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqUrl, nil)
@@ -50,15 +47,26 @@ func (c *Client) getWithLostResponseCtx(ctx context.Context, endpoint string, op
 		}
 	}
 
+	return req, nil
+}
+
+// getWithLostResponseCtx works as getCtx. With afterLostResponse set, an
+// attempt that the server can have answered is followed by one last attempt
+// with those query parameters (see retryDo).
+func (c *Client) getWithLostResponseCtx(ctx context.Context, endpoint string, opts, afterLostResponse map[string]string) (*http.Response, error) {
+	req, err := c.newGetRequest(ctx, endpoint, opts)
+	if err != nil {
+		return nil, err
+	}
+
 	var lostResponseURL *url.URL
 	if afterLostResponse != nil {
 		lostResponseURL, _ = url.Parse(c.buildUrl(endpoint, afterLostResponse))
 	}
 
-	// try request and if fail run 10 retries
 	resp, err := c.retryDo(ctx, req, lostResponseURL)
 	if err != nil {
-		return nil, errors.Wrap(err, "error making get request: %v", reqUrl)
+		return nil, errors.Wrap(err, "error making get request: %v", req.URL)
 	}
 
 	return resp, nil
@@ -411,6 +419,10 @@ func isDialError(err error) bool {
 // the server can have built a response that the client did not get. The same
 // applies to an attempt that the transport wrote more than one time.
 func (c *Client) retryDo(ctx context.Context, req *http.Request, lostResponseURL *url.URL) (*http.Response, error) {
+	return c.retryWithClient(ctx, c.http, req, lostResponseURL)
+}
+
+func (c *Client) retryWithClient(ctx context.Context, client *http.Client, req *http.Request, lostResponseURL *url.URL) (*http.Response, error) {
 	var (
 		originalBody []byte
 		err          error
@@ -448,7 +460,7 @@ func (c *Client) retryDo(ctx context.Context, req *http.Request, lostResponseURL
 		}
 
 		copiesSent.Store(0)
-		resp, err = c.http.Do(req)
+		resp, err = client.Do(req)
 
 		if err != nil {
 			// Stop when the caller's context ends. An http.Client.Timeout
@@ -469,7 +481,7 @@ func (c *Client) retryDo(ctx context.Context, req *http.Request, lostResponseURL
 
 			// Drop the other pooled connections, which may be dead too.
 			if isClosedConnectionError(err) {
-				c.http.CloseIdleConnections()
+				client.CloseIdleConnections()
 			}
 
 			if lostResponseURL != nil && !isDialError(err) {
@@ -508,6 +520,8 @@ func (c *Client) retryDo(ctx context.Context, req *http.Request, lostResponseURL
 			if err := c.LoginCtx(ctx); err != nil {
 				return errors.Wrap(err, "qbit re-login failed")
 			}
+			req = req.Clone(req.Context())
+			req.Header.Del("Cookie")
 			return errors.New("qbit re-login")
 		} else if resp.StatusCode < 500 {
 			return nil

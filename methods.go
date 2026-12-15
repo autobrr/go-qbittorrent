@@ -1185,12 +1185,16 @@ func (c *Client) syncMainData(ctx context.Context, rid int64, wantRaw bool) (*Ma
 		return nil, nil, errors.Wrap(ErrUnexpectedStatus, "could not get main data; status code: %d", resp.StatusCode)
 	}
 
+	return decodeMainData(resp.Body, rid, wantRaw)
+}
+
+func decodeMainData(r io.Reader, rid int64, wantRaw bool) (*MainData, map[string]any, error) {
 	var info MainData
 
 	// qBittorrent answers rid 0 with a full update, which can be large and
 	// needs no raw data. Thus only an update request reads the body two times.
 	if rid == 0 || !wantRaw {
-		if err := decodeStream(resp.Body, &info); err != nil {
+		if err := decodeStream(r, &info); err != nil {
 			return nil, nil, errors.Wrap(err, "could not unmarshal body")
 		}
 		if wantRaw && !info.FullUpdate {
@@ -1201,7 +1205,7 @@ func (c *Client) syncMainData(ctx context.Context, rid int64, wantRaw bool) (*Ma
 		return &info, nil, nil
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(r)
 	if err != nil {
 		return nil, nil, errors.Wrap(err, "could not read body")
 	}
