@@ -91,6 +91,25 @@ func TestSyncEventsFrameBoundaries(t *testing.T) {
 	}
 }
 
+func TestSyncEventsLastEventFieldWins(t *testing.T) {
+	const full = `{"rid":1,"full_update":true}`
+	for _, tt := range []struct {
+		name string
+		wire string
+	}{
+		{"becomes maindata", "event: future\ndata: " + full + "\nevent: maindata\nid: 1\n\n"},
+		{"becomes unrelated", "event: maindata\ndata: not JSON\nevent: future\n\n" + syncFrame(1, full)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			events, err := collectEvents(t.Context(), eventReaderClient(strings.NewReader(tt.wire)))
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			require.True(t, events[0].FullUpdate)
+			require.EqualValues(t, 1, events[0].Rid)
+		})
+	}
+}
+
 func TestSyncEventsLongLines(t *testing.T) {
 	text := strings.Repeat("a", 128*1024)
 	wire := ": " + text + "\n\n" + syncFrame(1, fmt.Sprintf(`{"rid":1,"full_update":true,"tags":[%q]}`, text))
@@ -185,6 +204,18 @@ func TestSyncEventsReadError(t *testing.T) {
 	require.ErrorIs(t, err, io.ErrClosedPipe)
 }
 
+func TestSyncEventsReadErrorBeforeFrameEnds(t *testing.T) {
+	for _, wire := range []string{
+		"event: future\ndata: " + fullUpdateTwoTorrents + "\n",
+		"event: maindata\ndata: not JSON\nevent: future\n",
+	} {
+		body := io.MultiReader(strings.NewReader(wire), iotest.ErrReader(io.ErrClosedPipe))
+		events, err := collectEvents(t.Context(), eventReaderClient(body))
+		require.Empty(t, events)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+	}
+}
+
 func TestSyncEventsStopBeforePublishingInvalidData(t *testing.T) {
 	first := syncFrame(1, fullUpdateTwoTorrents)
 	for _, tt := range []struct {
@@ -197,6 +228,7 @@ func TestSyncEventsStopBeforePublishingInvalidData(t *testing.T) {
 		{"missing full update", syncFrame(1, `{"rid":1}`), 0},
 		{"missing id", "event: maindata\ndata: " + fullUpdateTwoTorrents + "\n\n", 0},
 		{"mismatched id", syncFrame(2, fullUpdateTwoTorrents), 0},
+		{"invalid final maindata", "event: future\ndata: not JSON\nevent: maindata\nid: 1\n\n" + first, 0},
 		{"bad json", first + syncFrame(2, `{"rid":2,"torrents":`), 1},
 		{"gap", first + syncFrame(3, `{"rid":3,"tags":["missed"]}`), 1},
 		{"duplicate", first + first, 1},

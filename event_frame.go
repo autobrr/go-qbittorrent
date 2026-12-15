@@ -45,18 +45,14 @@ func (s *eventStream) read(name string, decode func(io.Reader) error) (string, e
 		if frame.done {
 			continue
 		}
-		var err error
-		canMatch := frame.name == "" || frame.name == name
-		if canMatch {
-			err = decode(frame)
-		}
-		if !frame.done && frame.name != name {
-			if _, skipErr := io.Copy(io.Discard, frame); skipErr != nil {
-				return "", skipErr
+		decodeErr := decode(frame)
+		if !frame.done {
+			if _, err := io.Copy(io.Discard, frame); err != nil {
+				return "", err
 			}
 		}
-		if canMatch && frame.name == name {
-			return frame.id, err
+		if frame.name == name {
+			return frame.id, decodeErr
 		}
 	}
 }

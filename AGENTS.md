@@ -68,6 +68,7 @@ rule that only review enforces is broken again, add a check in the same change.
 | An `httptest` handler reports with `t.Errorf` or `assert`, because it runs on a server goroutine | `TestHTTPHandlersInTestsDoNotFailNow` in `rules_handler_test.go` |
 | Every `.go` file is gofmt-formatted; the generators format their own output | `TestGoFilesAreGofmted` in `rules_format_test.go` |
 | A generated file matches its generator | `TestAllGeneratedFilesAreUpToDate` in `codegen_test.go` |
+| The last `event` field in a complete SSE frame determines whether to deliver its update or report its decode error | `TestSyncEventsLastEventFieldWins` and `TestSyncEventsStopBeforePublishingInvalidData` in `sync_events_test.go` |
 | The library filter matches the recorded qBittorrent results, apart from named differences | `TestFilterResultsMatchQBittorrent` in `filter_results_test.go` |
 | The recorded WebAPI actions match the qBittorrent source and the feature probes | `TestWebAPIActionsComplete` and `TestWebAPIActionsMatchFeatureProbes` in `webapi_actions_test.go` |
 | A test talks only to `httptest`, never to a real tracker or qBittorrent | Review only |
