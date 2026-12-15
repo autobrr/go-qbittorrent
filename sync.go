@@ -29,7 +29,9 @@ type SyncManager struct {
 	bgMu               sync.Mutex
 	bgDone             chan struct{} // closed when the background sync ends; nil when none runs
 	options            SyncOptions
-	seal               *snapshotSeal // nil unless SealSnapshots is on; only doSync uses it
+	seal               *snapshotSeal
+	stream             atomic.Pointer[managerStream]
+	polling            bool
 }
 
 type syncState struct {
@@ -225,6 +227,23 @@ func syncResult(res singleflight.Result) error {
 // round-trip parks every reader (including the *Unchecked getters) for the
 // full request duration whenever the server responds slowly.
 func (sm *SyncManager) doSync(ctx context.Context) (interface{}, error) {
+	sm.mu.Lock()
+	sm.polling = true
+	stream := sm.stream.Load()
+	sm.mu.Unlock()
+	defer func() {
+		sm.mu.Lock()
+		sm.polling = false
+		sm.mu.Unlock()
+	}()
+	if stream != nil {
+		stream.cancel()
+		select {
+		case <-stream.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	startTime := time.Now()
 
 	if sm.seal != nil {
@@ -250,7 +269,10 @@ func (sm *SyncManager) doSync(ctx context.Context) (interface{}, error) {
 	}
 
 	source, rawData, err := sm.client.SyncMainDataCtxWithRaw(fetchCtx, rid)
+	return nil, sm.processSync(ctx, source, rawData, startTime, err)
+}
 
+func (sm *SyncManager) processSync(ctx context.Context, source *MainData, rawData map[string]any, startTime time.Time, err error) error {
 	// The callback gets the sync deadline, not the one-attempt deadline of the
 	// fetch, which the fetch can have used up.
 	var cbErr error
@@ -263,6 +285,11 @@ func (sm *SyncManager) doSync(ctx context.Context) (interface{}, error) {
 	var next pendingSync
 	if err == nil {
 		next = sm.prepare(source, rawData)
+		if sm.stream.Load() != nil {
+			if err := next.checkStreamUpdate(); err != nil {
+				return err
+			}
+		}
 		if sm.seal != nil {
 			sm.seal.record(next.snapshot)
 		}
@@ -287,7 +314,7 @@ func (sm *SyncManager) doSync(ctx context.Context) (interface{}, error) {
 		if sm.options.OnError != nil {
 			sm.options.OnError(err)
 		}
-		return nil, err
+		return err
 	}
 	if len(leftOut) > 0 && sm.options.OnTorrentsLeftOut != nil {
 		sm.options.OnTorrentsLeftOut(leftOut)
@@ -300,7 +327,7 @@ func (sm *SyncManager) doSync(ctx context.Context) (interface{}, error) {
 		sm.options.OnSyncUpdate(*syncUpdate)
 	}
 
-	return nil, nil
+	return nil
 }
 
 // buildSnapshot builds the snapshot that follows prev after a sync response,
@@ -391,6 +418,9 @@ func (sm *SyncManager) applySyncResult(next pendingSync, startTime time.Time, sy
 	sm.clock.Store(&syncClock{last: now, duration: now.Sub(startTime)})
 	if syncErr == nil {
 		sm.lastSuccessfulSync = now
+		if stream := sm.stream.Load(); stream != nil && !stream.started() {
+			close(stream.ready)
+		}
 	}
 	sm.lastError = syncErr
 	return update, syncUpdate, leftOut
@@ -401,6 +431,16 @@ func (sm *SyncManager) applySyncResult(next pendingSync, startTime time.Time, sy
 // Missing data makes the caller wait for the sync, but for no longer than
 // the client timeout (one request attempt).
 func (sm *SyncManager) ensureFreshData() {
+	if stream := sm.stream.Load(); stream != nil {
+		if sm.options.DynamicSync && sm.snapshot.Load() == nil {
+			select {
+			case <-stream.ready:
+			case <-stream.done:
+			case <-time.After(sm.client.attemptTimeout()):
+			}
+		}
+		return
+	}
 	// It takes no lock, so a read does not wait for a sync that applies.
 	clock := sm.clock.Load()
 	coldCache := clock == nil
@@ -763,7 +803,9 @@ func (sm *SyncManager) autoSync(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(interval):
-			_ = sm.Sync(ctx)
+			if sm.stream.Load() == nil {
+				_ = sm.Sync(ctx)
+			}
 
 			// Calculate next interval based on sync options
 			if sm.options.DynamicSync {

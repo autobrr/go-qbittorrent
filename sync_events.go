@@ -29,6 +29,38 @@ func (c *Client) SyncEventsCtx(ctx context.Context) iter.Seq2[SyncEvent, error] 
 }
 
 func (c *Client) streamEvents(ctx context.Context, yield func(SyncEvent, error) bool) error {
+	state := syncState{data: &MainData{}}
+	return c.readEvents(ctx, 0, func(source *MainData, raw map[string]any) (bool, error) {
+		next := state.prepare(source, raw)
+		if err := next.checkStreamUpdate(); err != nil {
+			return false, err
+		}
+		state.publish(next, time.Now())
+		event := SyncEvent{Rid: source.Rid, FullUpdate: source.FullUpdate, SyncUpdate: state.update()}
+		return yield(event, nil), nil
+	})
+}
+
+func (next pendingSync) checkStreamUpdate() error {
+	if n := len(next.changes.TorrentsLeftOut); n != 0 {
+		return fmt.Errorf("maindata %d omitted fields for %d new torrents", next.source.Rid, n)
+	}
+	return nil
+}
+
+type idleReader struct {
+	io.Reader
+	timeout time.Duration
+	timer   *time.Timer
+}
+
+func (r *idleReader) Read(p []byte) (int, error) {
+	r.timer.Reset(r.timeout)
+	defer r.timer.Stop()
+	return r.Reader.Read(p)
+}
+
+func (c *Client) readEvents(ctx context.Context, idleTimeout time.Duration, receive func(*MainData, map[string]any) (bool, error)) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	startup := time.AfterFunc(c.attemptTimeout(), func() { cancel(context.DeadlineExceeded) })
@@ -43,15 +75,21 @@ func (c *Client) streamEvents(ctx context.Context, yield func(SyncEvent, error) 
 	}
 	defer body.Close()
 
-	stream := newEventStream(body)
-	state := syncState{data: &MainData{}}
+	var reader io.Reader = body
+	if idleTimeout > 0 {
+		timer := time.AfterFunc(idleTimeout, func() { cancel(context.DeadlineExceeded) })
+		timer.Stop()
+		reader = &idleReader{Reader: body, timeout: idleTimeout, timer: timer}
+	}
+	stream := newEventStream(reader)
+	var rid int64
 	for ctx.Err() == nil {
-		source, raw, err := stream.nextMainData(state.data.Rid)
+		source, raw, err := stream.nextMainData(rid)
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 		if err == io.EOF {
-			if state.data.Rid == 0 {
+			if rid == 0 {
 				return io.ErrUnexpectedEOF
 			}
 			return nil
@@ -59,17 +97,12 @@ func (c *Client) streamEvents(ctx context.Context, yield func(SyncEvent, error) 
 		if err != nil {
 			return err
 		}
-		next := state.prepare(source, raw)
-		if n := len(next.changes.TorrentsLeftOut); n != 0 {
-			return fmt.Errorf("maindata %d omitted fields for %d new torrents", source.Rid, n)
-		}
-		if state.data.Rid == 0 {
+		if rid == 0 {
 			startup.Stop()
 		}
-		state.publish(next, time.Now())
-		event := SyncEvent{Rid: source.Rid, FullUpdate: source.FullUpdate, SyncUpdate: state.update()}
-		if !yield(event, nil) {
-			return nil
+		rid = source.Rid
+		if more, err := receive(source, raw); !more || err != nil {
+			return err
 		}
 	}
 	return context.Cause(ctx)
