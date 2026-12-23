@@ -1,9 +1,9 @@
 {
   "content_bytes": 131072,
   "hash": "909a049b1e5761e6a47bf0638ca05ee88e27734a",
-  "image": "lscr.io/linuxserver/qbittorrent@sha256:05c1454f9a32967affc1f34f67f8cc0cc57dd805dca45489fe797095a6286556",
+  "image": "lscr.io/linuxserver/qbittorrent@sha256:bed7ec2b4268d7a904c864440a78c18ecc53e6b7e054413e9d1c99afb8c7f163",
   "network": "none",
   "piece_bytes": 65536,
-  "version": "v5.3.0",
+  "version": "v5.3.1",
   "webapi_version": "2.16.2"
 }
